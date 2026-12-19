@@ -1,0 +1,400 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 167a136..ac43871 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -133,11 +133,34 @@ static llm_attn_mask build_attn_inp_attn_mask(
+ 
+ // impl
+ 
++// [LAYER-SPLIT] the hidden state handed over by the previous pipeline stage
++void llm_graph_input_inject::set_input(const llama_ubatch * ubatch) {
++    if (ubatch->embd && embd && embd->buffer) {
++        ggml_backend_tensor_set(embd, ubatch->embd, 0,
++                (size_t) ubatch->n_tokens * embd->ne[0] * sizeof(float));
++    }
++}
++
++bool llm_graph_input_inject::can_reuse(const llm_graph_params & params) {
++    return embd && embd->ne[1] == params.ubatch.n_tokens;
++}
++
+ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+-    if (ubatch->token) {
++    // [LAYER-SPLIT] the token branch may be present in the graph but not selected (a stage that
++    // receives raw embeddings still carries the ids), in which case it has no buffer to fill
++    if (ubatch->token && tokens && tokens->buffer) {
+         const int64_t n_tokens = ubatch->n_tokens;
+ 
+         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
++    } else if (tokens && tokens->buffer) {
++        // [LAYER-SPLIT] pure-embd ubatch: initialize tokens to defined zeros so stale memory cannot
++        // leak run-to-run variance into split-stage logits.
++        static const std::vector<int32_t> zeros(4096, 0);
++        const size_t nbytes = ggml_nbytes(tokens);
++        for (size_t off = 0; off < nbytes; off += zeros.size()*sizeof(int32_t)) {
++            ggml_backend_tensor_set(tokens, zeros.data(), off,
++                                    std::min(nbytes - off, zeros.size()*sizeof(int32_t)));
++        }
+     }
+ 
+     if (ubatch->embd_row && embd_rows) {
+@@ -171,6 +194,21 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+         ggml_backend_tensor_set(mixed_tokens, ids.data(),    0, ggml_nbytes(mixed_tokens));
+         ggml_backend_tensor_set(mixed_slots,  slots.data(),  0, ggml_nbytes(mixed_slots));
+         ggml_backend_tensor_set(mixed_embd,   ubatch->embd,  0, ggml_nbytes(mixed_embd));
++    } else {
++        // [LAYER-SPLIT] zero unused mixed index buffers on non-mixed ubatches
++        static const std::vector<uint8_t> zbytes(4096 * sizeof(int64_t), 0);
++        if (mixed_tokens && mixed_tokens->buffer) {
++            const size_t nbytes = ggml_nbytes(mixed_tokens);
++            for (size_t off = 0; off < nbytes; off += zbytes.size()) {
++                ggml_backend_tensor_set(mixed_tokens, zbytes.data(), off, std::min(nbytes - off, zbytes.size()));
++            }
++        }
++        if (mixed_slots && mixed_slots->buffer) {
++            const size_t nbytes = ggml_nbytes(mixed_slots);
++            for (size_t off = 0; off < nbytes; off += zbytes.size()) {
++                ggml_backend_tensor_set(mixed_slots, zbytes.data(), off, std::min(nbytes - off, zbytes.size()));
++            }
++        }
+     }
+ 
+     if (scale_rows) {
+@@ -368,6 +406,12 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
+ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
+     GGML_ASSERT(out_ids);
+ 
++    // [LAYER-SPLIT] a split stage that always outputs every row may never use out_ids in its
++    // graph, so the allocator leaves it without a buffer - nothing to fill in that case
++    if (out_ids->buffer == nullptr) {
++        return;
++    }
++
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+     GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
+@@ -1776,6 +1820,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     n_embd           (hparams.n_embd),
+     n_layer          (hparams.n_layer()),
+     n_layer_nextn    (hparams.n_layer_nextn),
++    ls_first         (llm_layer_split_first()),
++    ls_last          (llm_layer_split_last((int) hparams.n_layer())),
+     n_rot            (hparams.n_rot()),
+     n_ctx            (cparams.n_ctx),
+     n_head           (hparams.n_head()),
+@@ -3088,6 +3134,22 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
+     return cur;
+ }
+ 
++ggml_tensor * llm_graph_context::build_inp_inject() const {
++    auto inp = std::make_unique<llm_graph_input_inject>();
++
++    auto & cur = inp->embd;
++
++    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
++    ggml_set_input(cur);
++    ggml_set_name(cur, "inp_inject");
++    cb(cur, "inp_inject", -1);
++    res->t_inp_embd = cur;
++
++    res->add_input(std::move(inp));
++
++    return cur;
++}
++
+ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
+     auto inp = std::make_unique<llm_graph_input_attn_temp>(hparams.n_attn_temp_floor_scale, hparams.f_attn_temp_scale, hparams.f_attn_temp_offset, hparams.attn_temp_pow);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index c4cf62d..1aea78a 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -202,6 +202,19 @@ public:
+     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
+ };
+ 
++// [LAYER-SPLIT] layer input carried over from the previous pipeline stage
++class llm_graph_input_inject : public llm_graph_input_i {
++public:
++    llm_graph_input_inject() = default;
++    virtual ~llm_graph_input_inject() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * embd = nullptr; // F32 [n_embd, n_tokens]
++};
++
+ // temperature tuning, used by llama4
+ class llm_graph_input_attn_temp : public llm_graph_input_i {
+ public:
+@@ -1144,6 +1157,8 @@ struct llm_graph_context {
+     const int64_t n_embd;
+     const int64_t n_layer;
+     const int64_t n_layer_nextn;
++    const int     ls_first;    // [LAYER-SPLIT] first layer this stage computes
++    const int     ls_last;     // [LAYER-SPLIT] one past the last layer this stage computes
+     const int64_t n_rot;
+     const int64_t n_ctx;       // user-specified context size (can be different from n_ctx_train)
+     const int64_t n_head;
+@@ -1355,6 +1370,7 @@ struct llm_graph_context {
+     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
+ 
+     ggml_tensor * build_inp_pos() const;
++    ggml_tensor * build_inp_inject() const; // [LAYER-SPLIT]
+ 
+     // applies the RoPE of layer il, cur is returned as is if the layer has none
+     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6d..d9d27f2 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -162,6 +162,11 @@ llama_kv_cache::llama_kv_cache(
+ 
+     const bool is_mla = hparams.is_mla();
+ 
++    // [LAYER-SPLIT] only allocate the cache for the layers this process actually runs.
++    const int  ls_first  = llm_layer_split_first();
++    const int  ls_last   = llm_layer_split_last((int) hparams.n_layer());
++    const bool ls_active = ls_first > 0 || ls_last < (int) hparams.n_layer();
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+@@ -173,21 +178,32 @@ llama_kv_cache::llama_kv_cache(
+             continue;
+         }
+ 
++        if (ls_active && ((int) il < ls_first || (int) il >= ls_last)) {
++            LLAMA_LOG_DEBUG("%s: layer %3d: filtered (layer split [%d, %d))\n", __func__, il, ls_first, ls_last);
++            continue;
++        }
++
+         if (share && other) {
+             const int32_t il_share = share(il);
+ 
+             if (il_share >= 0) {
+-                const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
++                const auto it_share = other->map_layer_ids.find(il_share);
++                if (it_share == other->map_layer_ids.end()) {
++                    LLAMA_LOG_WARN("%s: layer %3d: shared source %d is not in this stage, "
++                                   "allocating a private cache\n", __func__, il, il_share);
++                } else {
++                    const auto & layer_share = other->layers[it_share->second];
+ 
+-                LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
+-                        layer_share.k->data, layer_share.v->data);
++                    LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
++                            layer_share.k->data, layer_share.v->data);
+ 
+-                map_layer_ids[il] = layers.size();
++                    map_layer_ids[il] = layers.size();
+ 
+-                layers.push_back(layer_share);
+-                layers.back().il = il;
++                    layers.push_back(layer_share);
++                    layers.back().il = il;
+ 
+-                continue;
++                    continue;
++                }
+             }
+         }
+ 
+@@ -265,7 +281,17 @@ llama_kv_cache::llama_kv_cache(
+                 continue;
+             }
+ 
+-            GGML_ASSERT(map_layer_ids.find(il_reuse) != map_layer_ids.end());
++            // [LAYER-SPLIT] layers outside this stage were never created above
++            if (ls_active && ((int) il < ls_first || (int) il >= ls_last)) {
++                LLAMA_LOG_DEBUG("%s: - layer %3d: filtered (layer split [%d, %d))\n", __func__, il, ls_first, ls_last);
++                continue;
++            }
++
++            if (map_layer_ids.find(il_reuse) == map_layer_ids.end()) {
++                LLAMA_LOG_WARN("%s: - layer %3d: reuse source %d is not in this stage, no cache\n",
++                        __func__, il, il_reuse);
++                continue;
++            }
+ 
+             map_layer_ids[il] = map_layer_ids[il_reuse];
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 74a1036..d64adfb 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1132,6 +1132,46 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     GGML_UNUSED(userdata);
+ }
+ 
++// [LAYER-SPLIT] see src/llama-model.h
++static int g_layer_split_first = -1;
++static int g_layer_split_last  = -1;
++
++static void llm_layer_split_parse() {
++    if (g_layer_split_first >= 0) {
++        return;
++    }
++
++    g_layer_split_first = 0;
++    g_layer_split_last  = -1;
++
++    const char * env = getenv("LLAMA_LAYER_SPLIT");
++    if (!env || !*env) {
++        return;
++    }
++
++    int a = 0, b = 0;
++    if (sscanf(env, "%d:%d", &a, &b) == 2 && a >= 0 && b > a) {
++        g_layer_split_first = a;
++        g_layer_split_last  = b;
++        LLAMA_LOG_INFO("%s: layer split enabled: [%d, %d)\n", __func__, a, b);
++    } else {
++        LLAMA_LOG_WARN("%s: invalid LLAMA_LAYER_SPLIT '%s' (expected 'first:last'), ignored\n", __func__, env);
++    }
++}
++
++int llm_layer_split_first() {
++    llm_layer_split_parse();
++    return g_layer_split_first;
++}
++
++int llm_layer_split_last(int n_layer) {
++    llm_layer_split_parse();
++    if (g_layer_split_last < 0 || g_layer_split_last > n_layer) {
++        return n_layer;
++    }
++    return g_layer_split_last;
++}
++
+ const char * llm_type_name(llm_type type) {
+     switch (type) {
+         case LLM_TYPE_14M:           return "14M";
+@@ -2025,7 +2065,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         post_arch_tensors(ml);
+     }
+ 
+-    ml.done_getting_tensors();
++    // [LAYER-SPLIT] a split stage deliberately creates only the tensors of its own layer range
++    ml.done_getting_tensors(llm_layer_split_last(hparams.n_layer()) != hparams.n_layer() || llm_layer_split_first() != 0);
+ 
+     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 650e71d..0c74ffb 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1198,6 +1198,14 @@ struct llama_model_base : public llama_model {
+ 
+ const char * llm_type_name(llm_type type);
+ 
++// [LAYER-SPLIT] multi-process layer split, selected with LLAMA_LAYER_SPLIT=first:last
++// the model then only loads and computes layers in [first, last)
++// first == 0            -> this process computes the input embeddings from token ids
++// last  == n_layer      -> this process computes the final norm + LM head
++// otherwise the hidden state boundary is carried by the graph output t_embd (float32, [n_embd, n_tokens])
++int llm_layer_split_first();
++int llm_layer_split_last(int n_layer);
++
+ // convenience macro for loading local variables for load_tensors() in llama_model_base
+ // note: cast to int64_t since we will use these for the tensor dimensions
+ #define LLAMA_LOAD_LOCALS \
+@@ -1218,7 +1226,9 @@ const char * llm_type_name(llm_type type);
+     const int64_t n_rot          = hparams.n_rot();          GGML_UNUSED(n_rot); \
+     const int64_t n_expert       = hparams.n_expert;         GGML_UNUSED(n_expert); \
+     const int64_t n_expert_used  = hparams.n_expert_used();  GGML_UNUSED(n_expert_used); \
+-    const int64_t n_ctx_train    = hparams.n_ctx_train;      GGML_UNUSED(n_ctx_train);
++    const int64_t n_ctx_train    = hparams.n_ctx_train;      GGML_UNUSED(n_ctx_train); \
++    const int     ls_first       = llm_layer_split_first();  GGML_UNUSED(ls_first); \
++    const int     ls_last        = llm_layer_split_last(n_layer); GGML_UNUSED(ls_last);
+ 
+ // For internal test use
+ // TODO: remove
+diff --git a/src/models/minicpm5-moe.cpp b/src/models/minicpm5-moe.cpp
+index cf0ceba..0c87b74 100644
+--- a/src/models/minicpm5-moe.cpp
++++ b/src/models/minicpm5-moe.cpp
+@@ -23,20 +23,25 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
+     LLAMA_LOAD_LOCALS;
+     const int64_t n_expert_shared = hparams.n_expert_shared;
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    // [LAYER-SPLIT] ls_first / ls_last come from LLAMA_LOAD_LOCALS
++    if (ls_first == 0) {
++        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    }
+ 
+-    // output
+-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++    if (ls_last == n_layer) {
++        // output
++        output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++        output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+ 
+-    // if output is NULL, init from the input tok embed
+-    if (output == NULL) {
+-        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++        // if output is NULL, init from the input tok embed
++        if (output == NULL) {
++            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++        }
+     }
+ 
+     const int64_t n_ff_exp = hparams.n_ff_exp();
+ 
+-    for (int i = 0; i < n_layer; ++i) {
++    for (int i = ls_first; i < ls_last; ++i) {
+         auto & layer = layers[i];
+ 
+         // attention pre-normalization
+@@ -88,7 +93,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+     ggml_tensor * cur;
+     ggml_tensor * inpL;
+ 
+-    inpL = build_inp_embd(model.tok_embd);
++    inpL = ls_first > 0 ? build_inp_inject() : build_inp_embd(model.tok_embd);
+ 
+     // inp_pos - contains the positions
+     ggml_tensor * inp_pos = build_inp_pos();
+@@ -97,7 +102,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+ 
+     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    for (int il = ls_first; il < ls_last; ++il) {
+         res->t_layer_inp[il] = inpL;
+ 
+         ggml_tensor * inpSA = inpL;
+@@ -207,15 +212,22 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+ 
+     cur = inpL;
+ 
+-    cur = build_norm(cur,
+-            model.output_norm, NULL,
+-            LLM_NORM_RMS, -1);
++    if (ls_last == n_layer) {
++        cur = build_norm(cur,
++                model.output_norm, NULL,
++                LLM_NORM_RMS, -1);
++    }
+     cb(cur, "result_norm", -1);
+ 
+     res->t_embd = cur;
+ 
+-    // lm_head
+-    cur = build_lora_mm(model.output, cur);
+-    cb(cur, "result_output", -1);
+-    res->t_logits = cur;
++    if (ls_last == n_layer) {
++        // lm_head
++        cur = build_lora_mm(model.output, cur);
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++    } else {
++        // intermediate stage: t_embd carries the hidden state to the next stage
++        res->t_logits = nullptr;
++    }
+ }

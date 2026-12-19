@@ -56,3 +56,21 @@ git apply --reverse --check /path/to/llama-layer-split.patch
 它证明补丁完整描述了当前状态（多一个 hunk 或少一个都会失败）。
 注意生成补丁时**不要**加 `-c core.autocrlf=false`：Windows 上那会把行尾差异当成
 「整个文件重写」，`llama-kv-cache.cpp` 会从 47 行变成 6227 行，补丁从 69 KB 涨到 596 KB。
+
+## `llama-layer-split-minicpm5.patch`（`minicpm5_moe` 独立最小补丁）
+
+与上述 `7d7f028` 补丁并存，专门面向 `ggml-org/llama.cpp@79513e8`（已包含 `src/models/minicpm5-moe.cpp`）：
+
+| 项 | 值 |
+|---|---|
+| 文件 | `llama-layer-split-minicpm5.patch`（6 个文件，+195 / −28） |
+| 上游基线 | `ggml-org/llama.cpp@79513e8` |
+| 适用模型 | `minicpm5_moe`（如 `openbmb/MiniCPM5-15B-A2.5B-GGUF`） |
+
+主要内容（不包含实验性的 `ggml-hexagon.cpp` `mapbudget` 与 `gemma4 PLE` `TENSOR_DIM0_SLICE` 改动）：
+
+- `src/llama-graph.{h,cpp}`：恢复 `llm_graph_input_inject` 与 `build_inp_inject()`（`can_reuse` 校验 `embd->ne[1] == params.ubatch.n_tokens`）；非 mixed ubatch 清零 `mixed_tokens` / `mixed_slots`，修复 `79513e8` 新增 3 路 `has_mixed` 路径导致的非首段隐藏态污染；对 `out_ids->buffer == nullptr` 判空。
+- `src/models/minicpm5-moe.cpp`：`ls_first > 0` 时跳过 `tok_embd` 加载并改用 `build_inp_inject()`；`ls_last < n_layer` 时跳过 `output_norm` / `lm_head` 并置 `res->t_logits = nullptr`。
+- `src/llama-model.{h,cpp}`、`src/llama-kv-cache.cpp`：最小 `LLAMA_LAYER_SPLIT=first:last` 解析、`done_getting_tensors(bool)` 以及 KV 层区间过滤与跨段 `share`/`reuse` 保护。
+
+实测复现脚本与基准数据见 <https://github.com/HaipingShi/minicpm5-15b-sd8gen2-npu>。
