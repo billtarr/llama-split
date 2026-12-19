@@ -597,6 +597,64 @@ static int a_generate(llama_context * ctx, pipe_ctx & pc, const llama_vocab * vo
 
 // a non-first stage: consumes the upstream hidden state, decodes it, forwards the result.
 // the last stage samples instead of forwarding, and posts the token back to stage 0.
+static int env_int(const char * name, int def_val) {
+    const char * v = getenv(name);
+    if (!v || !*v) return def_val;
+    char * end = nullptr;
+    long n = strtol(v, &end, 10);
+    return (end != v) ? (int) n : def_val;
+}
+
+static float env_float(const char * name, float def_val) {
+    const char * v = getenv(name);
+    if (!v || !*v) return def_val;
+    char * end = nullptr;
+    float f = strtof(v, &end);
+    return (end != v) ? f : def_val;
+}
+
+static llama_sampler * build_sampler(const llama_vocab * vocab, float temp, int top_k, float top_p, uint32_t seed) {
+    llama_sampler_chain_params sp = llama_sampler_chain_default_params();
+    llama_sampler * smpl = llama_sampler_chain_init(sp);
+    if (temp <= 0.0f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(1));
+    } else {
+        const int   pen_last_n = env_int  ("SPLIT_PENALTY_LAST_N",   0);
+        const float pen_repeat = env_float("SPLIT_REPEAT_PENALTY",   1.0f);
+        const float pen_freq   = env_float("SPLIT_FREQ_PENALTY",     0.0f);
+        const float pen_pres   = env_float("SPLIT_PRESENCE_PENALTY", 0.0f);
+        const float dry_mult   = env_float("SPLIT_DRY_MULT",         0.0f);
+        const float dry_base   = env_float("SPLIT_DRY_BASE",         1.75f);
+        const int   dry_allow  = env_int  ("SPLIT_DRY_ALLOWED",      2);
+        const int   dry_last_n = env_int  ("SPLIT_DRY_LAST_N",       512);
+        const float min_p      = env_float("SPLIT_MIN_P",            0.0f);
+
+        const bool any_pen = (pen_repeat != 1.0f) || (pen_freq != 0.0f) || (pen_pres != 0.0f);
+        const int  eff_pen_last_n = (pen_last_n > 0) ? pen_last_n : (any_pen ? 128 : 0);
+        if (eff_pen_last_n > 0 && any_pen) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+                llama_vocab_n_tokens(vocab), eff_pen_last_n, pen_repeat, pen_freq, pen_pres));
+        }
+        if (dry_mult > 0.0f && dry_last_n > 0) {
+            static const char * breakers[] = {"\n", ":", "\""};
+            llama_sampler_chain_add(smpl, llama_sampler_init_dry(
+                vocab, dry_mult, dry_base, dry_allow, dry_last_n, breakers, 3));
+        }
+        if (top_k > 0) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+        }
+        if (top_p > 0.0f && top_p < 1.0f) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
+        }
+        if (min_p > 0.0f) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_min_p(min_p, 1));
+        }
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+    }
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
+    return smpl;
+}
+
 static int stage_worker(int idx, const char * model_path, int n_ctx, int n_threads, pipe_ctx & pc) {
     char tag[8];
     snprintf(tag, sizeof(tag), "[%d]", idx);
@@ -711,20 +769,7 @@ static int stage_worker(int idx, const char * model_path, int n_ctx, int n_threa
         if (pc.is_last) {
             if (do_sample) {
                 if (!smpl) {
-                    llama_sampler_chain_params sp = llama_sampler_chain_default_params();
-                    smpl = llama_sampler_chain_init(sp);
-                    if (pc.hdr->temp <= 0.0f) {
-                        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(1));
-                    } else {
-                        if (pc.hdr->top_k > 0) {
-                            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(pc.hdr->top_k));
-                        }
-                        if (pc.hdr->top_p > 0.0f && pc.hdr->top_p < 1.0f) {
-                            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(pc.hdr->top_p, 1));
-                        }
-                        llama_sampler_chain_add(smpl, llama_sampler_init_temp(pc.hdr->temp));
-                    }
-                    llama_sampler_chain_add(smpl, llama_sampler_init_dist((uint32_t) pc.hdr->seed));
+                    smpl = build_sampler(vocab, pc.hdr->temp, pc.hdr->top_k, pc.hdr->top_p, (uint32_t) pc.hdr->seed);
                     if (g_verbose) logf(tag, "sampler: temp %.2f top_k %d top_p %.2f seed %d\n",
                                         pc.hdr->temp, pc.hdr->top_k, pc.hdr->top_p, pc.hdr->seed);
                 }
@@ -1476,18 +1521,7 @@ static int v2_worker(int idx, const char * model_path, int n_ctx, int n_threads,
                     const int rid = in.hdr->rid;
                     if (smpl_rid[k] != rid) {
                         if (smpl[k]) llama_sampler_free(smpl[k]);
-                        llama_sampler_chain_params sp = llama_sampler_chain_default_params();
-                        smpl[k] = llama_sampler_chain_init(sp);
-                        if (in.hdr->temp <= 0.0f) {
-                            llama_sampler_chain_add(smpl[k], llama_sampler_init_top_k(1));
-                        } else {
-                            if (in.hdr->top_k > 0)
-                                llama_sampler_chain_add(smpl[k], llama_sampler_init_top_k(in.hdr->top_k));
-                            if (in.hdr->top_p > 0.0f && in.hdr->top_p < 1.0f)
-                                llama_sampler_chain_add(smpl[k], llama_sampler_init_top_p(in.hdr->top_p, 1));
-                            llama_sampler_chain_add(smpl[k], llama_sampler_init_temp(in.hdr->temp));
-                        }
-                        llama_sampler_chain_add(smpl[k], llama_sampler_init_dist(in.hdr->seed));
+                        smpl[k] = build_sampler(vocab, in.hdr->temp, in.hdr->top_k, in.hdr->top_p, in.hdr->seed);
                         smpl_rid[k] = rid;
                     }
                     const llama_token t = llama_sampler_sample(smpl[k], ctx[k], -1);

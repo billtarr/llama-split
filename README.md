@@ -117,6 +117,34 @@ bash build_stage.sh my_stage.c
 **接之前先跑 `stage_pass` 自检**：`STAGE_PASS_BIAS=0` 必须与不插 ext 时逐 token 相同，
 `=5000` 必须输出变样。两条都过才说明接缝是通的。
 
+## 可选防复读采样参数（环境变量）
+
+默认全部关闭，不设置时与上游采样链一致（`temp <= 0` 的贪心路径也保持不变）；多轮对话出现复读循环时（例如 Qwen3.5 系列）可按需通过环境变量开启：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `SPLIT_PENALTY_LAST_N` | `0`（任一惩罚系数生效时自动取 `128`） | 重复/频率/存在惩罚回看窗口（tokens） |
+| `SPLIT_REPEAT_PENALTY` | `1.0` | 重复惩罚系数 |
+| `SPLIT_FREQ_PENALTY` | `0.0` | 频率惩罚系数 |
+| `SPLIT_PRESENCE_PENALTY` | `0.0` | 存在惩罚系数 |
+| `SPLIT_DRY_MULT` | `0.0` | DRY 惩罚倍率（`>0` 且 `SPLIT_DRY_LAST_N > 0` 时启用，breakers: `\n`、`:`、`"`） |
+| `SPLIT_DRY_BASE` | `1.75` | DRY 指数基数 |
+| `SPLIT_DRY_ALLOWED` | `2` | DRY 允许的最短重复序列长度 |
+| `SPLIT_DRY_LAST_N` | `512` | DRY 扫描窗口（tokens） |
+| `SPLIT_MIN_P` | `0.0` | `min_p` 截断阈值（`>0` 时启用） |
+
+Qwen3.5 多轮对话推荐预设：
+
+```sh
+SPLIT_PENALTY_LAST_N=128 \
+SPLIT_REPEAT_PENALTY=1.08 \
+SPLIT_FREQ_PENALTY=0.05 \
+SPLIT_PRESENCE_PENALTY=1.25 \
+SPLIT_DRY_MULT=0.80 \
+SPLIT_MIN_P=0.05 \
+./bin/llama-split ...
+```
+
 ## 更细的东西
 
 都在 `docs/`：
