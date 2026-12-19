@@ -65,7 +65,7 @@ v73 上 DSP 侧可映射的权重总量约 **2048 MiB**（VA 窗口 2304 MB 扣�
 |---|---|
 | **fork 发生在任何 backend init 之前**（本仓库） | 天天在用：9B 三段常驻服务、`--slots 2` 并发、反复重启 |
 | 父进程加载完模型再 fork（想共享权重省内存） | 子进程第一次分配 session 直接 SIGSEGV（`L-033`、`L-044` ⑤） |
-| 父进程 HTP 已在跑，再 fork+exec 出另一个 HTP 进程 | 本项目不触发；`qwen-image-split` 那边挂过，但**真因是 OOM**（见下） |
+| 父进程 HTP 已在跑，再 fork+exec 出另一个 HTP 进程 | 本项目不触发；`sd-split` 那边挂过，但**真因是 OOM**（见下） |
 
 三个推论，每条都被实测钉过：
 
@@ -77,7 +77,7 @@ v73 上 DSP 侧可映射的权重总量约 **2048 MiB**（VA 窗口 2304 MB 扣�
    → 所谓「错开启动避免撞车」既治不了病，还会把并行初始化退化成串行，白亏时间。
 2. **exec 补救不了。** 子进程 `execv` 之后地址空间是干净的，但 **fork 那一刻**已经复制了
    父进程全部 fastrpc / dma_buf 的 VMA 与 fd 表；exec 拆这些 VMA 时仍要过驱动。
-   `qwen-image-split` 那次连 `close(3..1024)` + 6 s 错峰都加了，照样挂（`I-028`）。
+   `sd-split` 那次连 `close(3..1024)` + 6 s 错峰都加了，照样挂（`I-028`）。
 3. **代价必须认：每段各读一份权重。** 父进程碰过 backend 就没法靠 fork 共享页表，
    于是这里让子进程各自 mmap gguf —— 文件页缓存是系统级共享的，RSS 会重复计，
    物理内存只存一份（`L-044` ⑤ 记的就是这笔账）。
@@ -86,7 +86,7 @@ v73 上 DSP 侧可映射的权重总量约 **2048 MiB**（VA 窗口 2304 MB 扣�
 后端会话**（fastrpc PD / dspqueue / rpcmem block）。有就放弃，改成「一个什么都不做的 launcher
 先 fork 一批 worker，再各自 init」—— 也就是本仓库的形状。**先 fork 再 init，永远不要反过来。**
 
-> ⚠️ **别把这条当成「整机 hang 的解释」（11-11 更正）**：`qwen-image-split` 那两次死机拔掉
+> ⚠️ **别把这条当成「整机 hang 的解释」（11-11 更正）**：`sd-split` 那两次死机拔掉
 > `SYSTEM_LAST_KMSG` 后确认是 **OOM → OOM killer 杀 SystemUI/systemservice → OPPO DeathHealer
 > 主动 kernel panic**（`I-029`），与 fork 语义无关。本项目撞不上那条，真正原因是**内存量级**
 > —— 每段 ~1.4 GB、三段合计 ~4.5 GB；对面每个进程都加载完整 TE（4.8 GB），三份就顶满 23.6 GB。

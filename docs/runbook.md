@@ -293,6 +293,67 @@ QUIT                                             -> BYE
 但 `llama_chat_apply_template()` 没有传这个变量的入口。所以 `serve_http.py` 在渲染完 assistant
 前缀后自己补上这段字节，流式侧再用状态机把开头的空块吃掉。
 
+## 可选采样参数（SPLIT环境变量）
+
+12-20 合并的 PR #1 把末段（`stage_worker` 与 `v2_worker` 两处）的采样链抽成 `build_sampler()`，
+新增 9 个环境变量，**全部 opt-in、默认关闭**：不设任何 `SPLIT_*` 时采样链与旧版一致
+（`top_k → top_p → temp → dist`），`temp <= 0` 的贪心路径仍是 `top_k(1) + dist(seed)`（`L-082`）。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `SPLIT_PENALTY_LAST_N` | `0`（任一惩罚系数生效时自动取 `128`） | 重复 / 频率 / 存在惩罚回看窗口（tokens） |
+| `SPLIT_REPEAT_PENALTY` | `1.0` | 重复惩罚系数 |
+| `SPLIT_FREQ_PENALTY` | `0.0` | 频率惩罚系数 |
+| `SPLIT_PRESENCE_PENALTY` | `0.0` | 存在惩罚系数 |
+| `SPLIT_DRY_MULT` | `0.0` | DRY 惩罚倍率（`> 0` 且 `SPLIT_DRY_LAST_N > 0` 时启用；breakers 为 `\n`、`:`、`"`） |
+| `SPLIT_DRY_BASE` | `1.75` | DRY 指数基数 |
+| `SPLIT_DRY_ALLOWED` | `2` | DRY 允许的最短重复序列长度 |
+| `SPLIT_DRY_LAST_N` | `512` | DRY 扫描窗口（tokens） |
+| `SPLIT_MIN_P` | `0.0` | `min_p` 截断阈值（`> 0` 时启用） |
+
+用途：Qwen3.5-9B 多轮对话会陷入 Markdown 引用块复读循环，开 penalties + DRY + min_p 可打断。
+多轮 Qwen3.5 的推荐预设（作者实测两轮 5.68 / 5.08 t/s、均 `finish=stop`）：
+
+```sh
+SPLIT_PENALTY_LAST_N=128 \
+SPLIT_REPEAT_PENALTY=1.08 \
+SPLIT_FREQ_PENALTY=0.05 \
+SPLIT_PRESENCE_PENALTY=1.25 \
+SPLIT_DRY_MULT=0.80 \
+SPLIT_MIN_P=0.05 \
+./bin/llama-split ...
+```
+
+> ★ 仓库里的预编译 `llama-split` 是 PR #1 之前的构建（12-20 的合并只改了 `llama-split.cpp` 源文件，没重编）：
+> **`./build.sh` 重编之前这些变量不会生效**；重编需要带 `include/` 和 `lib/` 的 llama.cpp 树。
+
+## 六段64K配置（第三方实测）
+
+> 来源：HaipingShi 在 PR #1 评论区给出的 8 Gen 2 / 24 GB 实测（`L-084`，**待验** —— 本地未复现）。
+> 利用 Qwen3.5-9B 的混合注意力（8 层 full attention + 24 层常量内存 Gated-DeltaNet），
+> 单槽 6 段可把 Q6 权重与 64K FP16 KV 一起装进 v73 的 HTP 窗口，不需要磁盘 offload。
+
+```bash
+./bin/llama-split \
+  -m <qwen35-9b-i1-Q6_K.gguf> \
+  -c 65536 --split 5,11,17,23,28 --embd 4096 \
+  --batch 64 --slots 1 \
+  --route '.*output\.weight=htp' --serve 18080
+```
+
+| 段 | 层 | 估计 HTP0 VA / 上限 |
+|---|---|---|
+| A | `[0,5)` | ~1125 / 1500 MiB |
+| B | `[5,11)` | ~1299 / 1800 MiB |
+| C | `[11,17)` | ~1546 / 1800 MiB |
+| D | `[17,23)` | ~1299 / 1800 MiB |
+| E | `[23,28)` | ~1372 / 1800 MiB |
+| F | `[28,32)` + `lm_head` | ~1748 / 1950 MiB |
+
+实测口径：`i1-Q6_K` 7.04 GiB；全程 `MemAvailable` 4.28~4.53 GiB；短 prompt decode 5.08~5.71 t/s；
+13,199-token 流式召回 `ttft 84.9 s`、总 86.5 s 命中；20,799-token prefill 压力 ~145 t/s、decode 4.73 t/s；
+各段日志 `fastrpc_mmap` 错误 0。另：7.12 GiB 的 `Q6_K_S` 微调版用同一布局也跑通（F 段 ~1787 / 1950 MiB）。
+
 ## 量化（HF → GGUF）
 
 ```bash

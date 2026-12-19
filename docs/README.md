@@ -58,6 +58,19 @@ decode 从 3.36 → **5.05 t/s**（`L-058`）。这是 `--route` 存在的理由
 **IPC 落在噪声里（≤1%）**，详见 `architecture.md` §3。lm_head 挪到 DSP 后每层还从 6.2 降到 4.6 ms，
 整链 267 → 198 ms（`L-058`）。
 
+## 两个上游补丁基线
+
+llama.cpp 侧改造全部以补丁放在仓库 `patches/`（**补丁在仓库，llama.cpp 源码要自己 clone**），
+两条上游基线并存、互不依赖：
+
+| 补丁 | 上游基线 | 规模 | 面向模型 | 说明 |
+|---|---|---|---|---|
+| `llama-layer-split.patch` | `7d7f028` | 15 文件 +758 / −82 | Qwen3.5 系列（9B 等） | 仓库 `lib/*.so` 即是在这份补丁上编出来的（`L-046`、`L-058`） |
+| `llama-layer-split-minicpm5.patch` | `79513e8` | 6 文件 +195 / −28 | `minicpm5_moe`（MiniCPM5-15B-A2.5B） | 独立最小补丁：修 79513e8 新增的 3 路 `has_mixed` 路径对非首段隐藏态的污染（非 mixed ubatch 清零 `mixed_tokens` / `mixed_slots`、恢复 `inp_inject`、`out_ids` 判空）；按 `ls_first` / `ls_last` 跳过首段 `tok_embd` 与末段 `output_norm` + `lm_head`（`L-083`） |
+
+基线必须各自对上：`git checkout <sha>` 后 `git apply <patch>`。新补丁随 PR #2 于 12-20 合入，
+不改旧补丁和现有 `lib/*.so`；细节见仓库 `patches/README.md`。
+
 ## 五条容易踩的硬约束
 
 1. **父进程绝不能碰 llama**：加载过模型再 fork，子进程第一次分配 session 就 SIGSEGV（`L-033`）。
