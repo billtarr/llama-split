@@ -25,7 +25,7 @@ Release：[`v0.2`](https://github.com/billtarr/llama-split/releases/tag/v0.2)　
 - **PR #1 · 采样**：`llama-split.cpp` 的采样链抽成 `build_sampler()`，新增 9 个 `SPLIT_*` 环境变量（opt-in、默认关闭）开启 penalties / DRY / min_p —— 用法见下文「可选防复读采样参数（环境变量）」一节。
 - **PR #2 · `minicpm5_moe` 补丁**：新增 `patches/llama-layer-split-minicpm5.patch`（6 文件 +195 / −28，基线 `llama.cpp@79513e8`，面向 MiniCPM5-15B-A2.5B），修 79513e8 新增的 3 路 `has_mixed` 路径对非首段隐藏态的污染；与 `7d7f028` 的 `llama-layer-split.patch` 并存，不改现有 `lib/*.so`。
 - **文档**：`docs/README.md` 加「两个上游补丁基线」、`docs/runbook.md` 加「可选采样参数（SPLIT环境变量）」与「六段64K配置（第三方实测）」、`docs/ledger.md` 重抽（61 条 L + 3 条 E）。
-- ⚠️ 仓库里的预编译 `llama-split` 还是 v0.1 构建（本次只改了 `llama-split.cpp` 源文件）：`./build.sh` 重编后 `SPLIT_*` 才生效。
+- ⚠️ **预编译二进制未重编**：本次合并（v0.2）只改了 `llama-split.cpp` 源文件，仓库里跟踪的 `llama-split` 与 `v0.1` 是同一个文件（blob `96f784b`，11-13 构建，二进制里没有 `SPLIT_*` 字符串）；GitHub Release 也不含二进制资产。用 `./build.sh` 重编后 `SPLIT_*` 才生效。
 
 ## 目录
 
