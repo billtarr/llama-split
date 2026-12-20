@@ -17,6 +17,16 @@
 | 数值 | 与 CPU 单进程逐 token 一致 |
 | 上下文 | 8192（混合注意力，仅 1/4 层有 KV） |
 
+## 更新（v0.2 · 2026-12-20）
+
+合并了 @HaipingShi 的两个 PR（[#1](https://github.com/billtarr/llama-split/pull/1)、[#2](https://github.com/billtarr/llama-split/pull/2)）并同步了文档。
+Release：[`v0.2`](https://github.com/billtarr/llama-split/releases/tag/v0.2)　｜　回退点：`v0.1` = `b790407`
+
+- **PR #1 · 采样**：`llama-split.cpp` 的采样链抽成 `build_sampler()`，新增 9 个 `SPLIT_*` 环境变量（opt-in、默认关闭）开启 penalties / DRY / min_p —— 用法见下文「可选防复读采样参数（环境变量）」一节。
+- **PR #2 · `minicpm5_moe` 补丁**：新增 `patches/llama-layer-split-minicpm5.patch`（6 文件 +195 / −28，基线 `llama.cpp@79513e8`，面向 MiniCPM5-15B-A2.5B），修 79513e8 新增的 3 路 `has_mixed` 路径对非首段隐藏态的污染；与 `7d7f028` 的 `llama-layer-split.patch` 并存，不改现有 `lib/*.so`。
+- **文档**：`docs/README.md` 加「两个上游补丁基线」、`docs/runbook.md` 加「可选采样参数（SPLIT环境变量）」与「六段64K配置（第三方实测）」、`docs/ledger.md` 重抽（61 条 L + 3 条 E）。
+- ⚠️ 仓库里的预编译 `llama-split` 还是 v0.1 构建（本次只改了 `llama-split.cpp` 源文件）：`./build.sh` 重编后 `SPLIT_*` 才生效。
+
 ## 目录
 
 ```
@@ -43,6 +53,10 @@ lib/                运行时依赖：12 个 .so（88 MB），含 5 个 SoC 的 
 docs/               设计文档（架构 / 操作 / 冷启动成本 / 抽出的台账）。**权威版本在工作区**
                     `docs/60-llama-split/`，这里是副本，用 sync_docs.py 同步，别直接改
 sync_docs.py        从工作区同步 docs/ 并重新抽取台账（幂等，源文档漂移时会报错）
+
+patches/            llama.cpp 侧补丁，两条上游基线并存：
+                    llama-layer-split.patch（7d7f028）、llama-layer-split-minicpm5.patch（79513e8）
+                    （用法与改了什么见 patches/README.md）
 
 history/            11-09 一次性实验脚本（4B 时代的分步排查），**不是现役**，留作证据
 ```
@@ -154,8 +168,9 @@ SPLIT_MIN_P=0.05 \
 | 它现在是什么形状、通用化还缺什么 | [`docs/architecture.md`](docs/architecture.md) ★ 主线 |
 | 怎么编、怎么跑、怎么验数值、切点怎么选 | [`docs/runbook.md`](docs/runbook.md) |
 | 冷启动 3 s 花在哪、怎么摊掉 | [`docs/create-overhead.md`](docs/create-overhead.md) |
-| 一句话结论（40 条 L + E-016，含被否决的方案） | [`docs/ledger.md`](docs/ledger.md) |
+| 一句话结论（61 条 L `L-024`~`L-084` + 3 条 E，含被否决的方案） | [`docs/ledger.md`](docs/ledger.md) |
 | 索引与入口 | [`docs/README.md`](docs/README.md) |
+| llama.cpp 侧补丁（两个上游基线）怎么用 | [`patches/README.md`](patches/README.md) |
 
 `docs/` 是工作区 `docs/60-llama-split/` 的副本（那边还有 PMS / Qwen-Image / gemma4 等块）。
 **不要在 `docs/` 里直接改**，改完工作区跑 `python sync_docs.py` 同步回来。
